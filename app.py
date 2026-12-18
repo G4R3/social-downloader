@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import logging
 import mimetypes
+import zipfile
 
 from pathlib import Path
 from urllib.parse import urlparse
@@ -29,10 +30,12 @@ logger = logging.getLogger("social-downloader")
 # APPLICATION
 # --------------------------------------------------
 
+VERSION = "1.6.0"
+
 app = FastAPI(
     title="Social Downloader",
-    description="Social media video downloader API",
-    version="1.5.0"
+    description="Social media image and video downloader API",
+    version=VERSION
 )
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
@@ -40,7 +43,16 @@ API_TOKEN = os.getenv("API_TOKEN", "").strip()
 MAX_SIZE = 100 * 1024 * 1024
 
 ALLOWED_EXTENSIONS = {
+    ".mp4", ".mov", ".m4v", ".webm", ".mkv",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif"
+}
+
+VIDEO_EXTENSIONS = {
     ".mp4", ".mov", ".m4v", ".webm", ".mkv"
+}
+
+IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif"
 }
 
 ALLOWED_DOMAINS = {
@@ -174,12 +186,14 @@ def get_download_options(folder: str, platform: str):
 
     options = {
         "outtmpl": str(
-            Path(folder) / "video.%(ext)s"
+            Path(folder) / "%(autonumber)03d_%(id)s.%(ext)s"
         ),
 
-        "format": "best[ext=mp4]/best",
+        # Let yt-dlp select the best available media.
+        "format": "best/bestvideo+bestaudio",
 
-        "noplaylist": True,
+        # Allow carousel and multi-item extraction.
+        "noplaylist": False,
 
         "max_filesize": MAX_SIZE,
 
@@ -199,22 +213,73 @@ def get_download_options(folder: str, platform: str):
 
         "merge_output_format": "mp4",
 
-        # Allow yt-dlp to use its available
-        # JavaScript challenge components.
         "remote_components": ["ejs:github"],
 
-        # Keep diagnostic messages in Render logs.
         "logger": logger
     }
 
-    # IMPORTANT:
-    # Do not force YouTube to use web_safari.
-    # Let yt-dlp select available player clients.
-
-    # Do not force Chrome impersonation.
-    # This avoids incompatible impersonation targets.
-
     return options
+
+
+# --------------------------------------------------
+# FIND DOWNLOADED MEDIA
+# --------------------------------------------------
+
+def find_media(folder: str):
+
+    return sorted(
+        [
+            file
+            for file in Path(folder).rglob("*")
+            if file.is_file()
+            and file.suffix.lower() in ALLOWED_EXTENSIONS
+            and file.stat().st_size > 0
+        ]
+    )
+
+
+# --------------------------------------------------
+# CHECK SIZE
+# --------------------------------------------------
+
+def check_media_size(files):
+
+    total_size = sum(
+        file.stat().st_size
+        for file in files
+    )
+
+    if total_size > MAX_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail="Total downloaded media exceeds the 100 MB limit."
+        )
+
+    return total_size
+
+
+# --------------------------------------------------
+# CREATE ZIP ARCHIVE
+# --------------------------------------------------
+
+def create_archive(files, folder: str):
+
+    archive_path = Path(folder) / "Social_Download.zip"
+
+    with zipfile.ZipFile(
+        archive_path,
+        "w",
+        compression=zipfile.ZIP_DEFLATED
+    ) as archive:
+
+        for index, file in enumerate(files, start=1):
+
+            archive.write(
+                file,
+                arcname=f"{index:03d}_{file.name}"
+            )
+
+    return archive_path
 
 
 # --------------------------------------------------
@@ -227,7 +292,7 @@ def home():
     return {
         "service": "Social Downloader",
         "status": "online",
-        "version": "1.5.0"
+        "version": VERSION
     }
 
 
@@ -240,7 +305,7 @@ def health():
 
     return {
         "status": "healthy",
-        "version": "1.5.0"
+        "version": VERSION
     }
 
 
@@ -261,6 +326,11 @@ def platforms():
             "Threads",
             "Pinterest",
             "Snapchat"
+        ],
+        "media_types": [
+            "Videos",
+            "Images",
+            "Multi-item posts where supported"
         ],
         "note": (
             "Availability depends on public access, "
@@ -294,7 +364,7 @@ def download(
     try:
 
         logger.info(
-            "Starting %s download",
+            "Starting %s media download",
             platform
         )
 
@@ -306,58 +376,67 @@ def download(
         with YoutubeDL(options) as ydl:
             ydl.download([url])
 
-        files = [
-            file
-            for file in Path(folder).iterdir()
-            if file.is_file()
-            and file.suffix.lower() in ALLOWED_EXTENSIONS
-        ]
+        files = find_media(folder)
 
         if not files:
             raise HTTPException(
                 status_code=422,
-                detail="No downloadable video was found."
+                detail=(
+                    "No downloadable image or video was found. "
+                    "The post may be unavailable or restricted."
+                )
             )
 
-        video = max(
+        total_size = check_media_size(files)
+
+        # One media file: return it directly.
+        if len(files) == 1:
+
+            media = files[0]
+
+            media_type = (
+                mimetypes.guess_type(media.name)[0]
+                or "application/octet-stream"
+            )
+
+            filename = (
+                "Social_Download" + media.suffix.lower()
+            )
+
+            logger.info(
+                "%s download completed: %s (%s bytes)",
+                platform,
+                filename,
+                total_size
+            )
+
+            return FileResponse(
+                path=str(media),
+                media_type=media_type,
+                filename=filename,
+                background=BackgroundTask(
+                    shutil.rmtree,
+                    folder,
+                    ignore_errors=True
+                )
+            )
+
+        # Multiple media files: return a ZIP.
+        archive = create_archive(
             files,
-            key=lambda file: file.stat().st_size
-        )
-
-        file_size = video.stat().st_size
-
-        if file_size == 0:
-            raise HTTPException(
-                status_code=422,
-                detail="Downloaded file is empty."
-            )
-
-        if file_size > MAX_SIZE:
-            raise HTTPException(
-                status_code=413,
-                detail="Video exceeds the 100 MB limit."
-            )
-
-        media_type = (
-            mimetypes.guess_type(video.name)[0]
-            or "application/octet-stream"
-        )
-
-        filename = (
-            "Social_Download" + video.suffix.lower()
+            folder
         )
 
         logger.info(
-            "%s download completed: %s (%s bytes)",
+            "%s multi-item download completed: %s files",
             platform,
-            filename,
-            file_size
+            len(files)
         )
 
         return FileResponse(
-            path=str(video),
-            media_type=media_type,
-            filename=filename,
+            path=str(archive),
+            media_type="application/zip",
+            filename="Social_Download.zip",
             background=BackgroundTask(
                 shutil.rmtree,
                 folder,
@@ -377,7 +456,7 @@ def download(
     except DownloadError:
 
         logger.exception(
-            "%s extraction failed",
+            "%s media extraction failed",
             platform
         )
 
@@ -389,7 +468,7 @@ def download(
         raise HTTPException(
             status_code=422,
             detail=(
-                f"{platform.capitalize()} could not provide this video. "
+                f"{platform.capitalize()} could not provide this media. "
                 "It may be unavailable or restricted."
             )
         )
@@ -410,3 +489,4 @@ def download(
             status_code=500,
             detail="An unexpected download error occurred."
         )
+        
