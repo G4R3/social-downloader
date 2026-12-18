@@ -19,14 +19,18 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 
-# --------------------------------------------------
-# LOGGING AND APPLICATION
-# --------------------------------------------------
+# ==================================================
+# APPLICATION
+# ==================================================
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("social-downloader")
 
-VERSION = "1.7.0"
+VERSION = "2.0.0"
+
+MAX_SIZE = 100 * 1024 * 1024
+MAX_ITEMS = 20
+EXTRACTION_TIMEOUT = 180
 
 app = FastAPI(
     title="Social Downloader",
@@ -35,9 +39,6 @@ app = FastAPI(
 )
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
-
-MAX_SIZE = 100 * 1024 * 1024
-MAX_ITEMS = 20
 
 VIDEO_EXTENSIONS = {
     ".mp4", ".mov", ".m4v", ".webm", ".mkv"
@@ -65,17 +66,17 @@ ALLOWED_DOMAINS = {
 }
 
 
-# --------------------------------------------------
+# ==================================================
 # REQUEST MODEL
-# --------------------------------------------------
+# ==================================================
 
 class DownloadRequest(BaseModel):
     url: HttpUrl
 
 
-# --------------------------------------------------
+# ==================================================
 # AUTHENTICATION
-# --------------------------------------------------
+# ==================================================
 
 def authenticate(authorization: str):
 
@@ -85,27 +86,23 @@ def authenticate(authorization: str):
             detail="Server API token is not configured."
         )
 
-    if not authorization:
-        raise HTTPException(
-            status_code=401,
-            detail="Authorization token missing."
-        )
-
-    supplied_token = authorization.strip()
+    supplied_token = (authorization or "").strip()
 
     if supplied_token.lower().startswith("bearer "):
         supplied_token = supplied_token[7:].strip()
 
-    if not hmac.compare_digest(supplied_token, API_TOKEN):
+    if not supplied_token or not hmac.compare_digest(
+        supplied_token, API_TOKEN
+    ):
         raise HTTPException(
             status_code=401,
-            detail="Invalid authorization token."
+            detail="Invalid or missing authorization token."
         )
 
 
-# --------------------------------------------------
+# ==================================================
 # URL VALIDATION
-# --------------------------------------------------
+# ==================================================
 
 def validate_url(url: str):
 
@@ -139,9 +136,9 @@ def validate_url(url: str):
     return host
 
 
-# --------------------------------------------------
+# ==================================================
 # PLATFORM DETECTION
-# --------------------------------------------------
+# ==================================================
 
 def get_platform(host: str):
 
@@ -172,9 +169,9 @@ def get_platform(host: str):
     return "unknown"
 
 
-# --------------------------------------------------
-# YT-DLP OPTIONS
-# --------------------------------------------------
+# ==================================================
+# YT-DLP CONFIGURATION
+# ==================================================
 
 def get_download_options(folder: str, platform: str):
 
@@ -186,30 +183,25 @@ def get_download_options(folder: str, platform: str):
         "format": "best[ext=mp4]/best",
 
         "noplaylist": False,
-
         "playlistend": MAX_ITEMS,
 
         "max_filesize": MAX_SIZE,
 
         "socket_timeout": 30,
-
         "retries": 3,
-
         "fragment_retries": 3,
-
-        "extractor_retries": 2,
+        "extractor_retries": 3,
 
         "quiet": True,
-
         "no_warnings": False,
-
         "restrictfilenames": True,
 
         "merge_output_format": "mp4",
 
-        # YouTube JavaScript challenge support
+        # YouTube JavaScript challenge support.
+        # Deno must also be installed on Render.
         "js_runtimes": {
-            "deno": {}
+            "deno": {"path": "deno"}
         },
 
         "remote_components": [
@@ -220,70 +212,108 @@ def get_download_options(folder: str, platform: str):
     }
 
 
-# --------------------------------------------------
-# FIND MEDIA FILES
-# --------------------------------------------------
+# ==================================================
+# FIND DOWNLOADED MEDIA
+# ==================================================
 
 def find_media(folder: str):
 
-    return sorted(
-        [
-            file
-            for file in Path(folder).rglob("*")
-            if file.is_file()
-            and file.suffix.lower() in ALLOWED_EXTENSIONS
-            and file.stat().st_size > 0
-        ]
-    )
+    root = Path(folder).resolve()
+    found = []
+
+    for file in root.rglob("*"):
+
+        if not file.is_file():
+            continue
+
+        if file.suffix.lower() not in ALLOWED_EXTENSIONS:
+            continue
+
+        try:
+            resolved = file.resolve()
+
+            if root not in resolved.parents:
+                continue
+
+            if resolved.stat().st_size > 0:
+                found.append(resolved)
+
+        except OSError:
+            logger.warning(
+                "Could not inspect file: %s", file
+            )
+
+    return sorted(found)
 
 
-# --------------------------------------------------
-# INSTAGRAM IMAGE FALLBACK
-# --------------------------------------------------
+# ==================================================
+# INSTAGRAM IMAGE DOWNLOADER
+# ==================================================
 
 def download_instagram_images(url: str, folder: str):
 
     executable = shutil.which("gallery-dl")
 
     if not executable:
-        raise RuntimeError(
-            "gallery-dl is not installed on the server."
+        logger.warning(
+            "gallery-dl is not installed."
         )
+        return []
 
-    logger.info("Trying Instagram image extraction.")
-
-    result = subprocess.run(
-        [
-            executable,
-            "--destination",
-            folder,
-            url
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120
+    logger.info(
+        "Attempting login-free Instagram image extraction."
     )
 
+    try:
+
+        result = subprocess.run(
+            [
+                executable,
+                "--destination",
+                folder,
+                url
+            ],
+            capture_output=True,
+            text=True,
+            timeout=EXTRACTION_TIMEOUT,
+            check=False
+        )
+
+    except subprocess.TimeoutExpired:
+
+        logger.warning(
+            "Instagram image extraction timed out."
+        )
+
+        return []
+
     if result.stdout:
-        logger.info("gallery-dl: %s", result.stdout[-2000:])
+        logger.info(
+            "gallery-dl: %s",
+            result.stdout[-1500:]
+        )
 
     if result.stderr:
-        logger.warning("gallery-dl: %s", result.stderr[-2000:])
+        logger.warning(
+            "gallery-dl: %s",
+            result.stderr[-1500:]
+        )
 
     files = find_media(folder)
 
     if result.returncode != 0 and not files:
-        raise RuntimeError(
-            "Instagram image extraction failed. "
-            "The post may be private, unavailable, or restricted."
+
+        logger.warning(
+            "Instagram refused or restricted image extraction. "
+            "No login cookies are configured."
         )
 
     return files
 
 
-# --------------------------------------------------
+# ==================================================
 # SIZE VALIDATION
-# --------------------------------------------------
+# ==================================================
 
 def check_media_size(files):
 
@@ -295,15 +325,15 @@ def check_media_size(files):
     if total_size > MAX_SIZE:
         raise HTTPException(
             status_code=413,
-            detail="Total downloaded media exceeds the 100 MB limit."
+            detail="Total media exceeds the 100 MB limit."
         )
 
     return total_size
 
 
-# --------------------------------------------------
-# ZIP MULTIPLE MEDIA FILES
-# --------------------------------------------------
+# ==================================================
+# ZIP MULTIPLE FILES
+# ==================================================
 
 def create_archive(files, folder: str):
 
@@ -325,9 +355,9 @@ def create_archive(files, folder: str):
     return archive_path
 
 
-# --------------------------------------------------
-# RESPONSE HELPER
-# --------------------------------------------------
+# ==================================================
+# RESPONSE
+# ==================================================
 
 def media_response(files, folder: str, platform: str):
 
@@ -339,7 +369,7 @@ def media_response(files, folder: str, platform: str):
 
     total_size = check_media_size(files)
 
-    # Return one image or video directly.
+    # Single image or video.
     if len(files) == 1:
 
         media = files[0]
@@ -371,7 +401,7 @@ def media_response(files, folder: str, platform: str):
             )
         )
 
-    # Return multiple images/videos as ZIP.
+    # Multiple images or videos.
     archive = create_archive(files, folder)
 
     logger.info(
@@ -392,9 +422,9 @@ def media_response(files, folder: str, platform: str):
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # HOME
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/")
 def home():
@@ -406,9 +436,9 @@ def home():
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # HEALTH CHECK
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/health")
 def health():
@@ -419,9 +449,9 @@ def health():
     }
 
 
-# --------------------------------------------------
-# PLATFORM INFORMATION
-# --------------------------------------------------
+# ==================================================
+# SUPPORTED PLATFORMS
+# ==================================================
 
 @app.get("/platforms")
 def platforms():
@@ -437,21 +467,29 @@ def platforms():
             "Pinterest",
             "Snapchat"
         ],
+
         "media_types": [
             "Videos",
             "Images",
             "Multi-item posts where supported"
         ],
+
+        "instagram": (
+            "Login-free extraction only. "
+            "Some posts may be unavailable."
+        ),
+
         "note": (
             "Availability depends on public access, "
-            "platform restrictions and extractor support."
+            "platform restrictions and extractor support. "
+            "Only download content you own or have permission to save."
         )
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # DOWNLOAD ENDPOINT
-# --------------------------------------------------
+# ==================================================
 
 @app.post("/download")
 def download(
@@ -474,7 +512,7 @@ def download(
     try:
 
         logger.info(
-            "Starting %s media download",
+            "Starting %s download.",
             platform
         )
 
@@ -492,39 +530,45 @@ def download(
         except DownloadError:
 
             logger.exception(
-                "%s yt-dlp extraction failed",
+                "%s yt-dlp extraction failed.",
                 platform
             )
 
-            # Instagram image-only posts may not
-            # contain a video for yt-dlp to extract.
             if platform != "instagram":
                 raise
 
         files = find_media(folder)
 
-        # Second attempt: gallery-dl for Instagram
-        # posts where yt-dlp did not return media.
-        if platform == "instagram" and not files:
+        # Instagram image fallback:
+        # Try even if a video was already downloaded.
+        if platform == "instagram":
 
-            logger.info(
-                "No video found. Trying Instagram image downloader."
+            has_images = any(
+                file.suffix.lower() in IMAGE_EXTENSIONS
+                for file in files
             )
 
-            download_instagram_images(
-                url,
-                folder
-            )
+            if not has_images:
 
-            files = find_media(folder)
+                logger.info(
+                    "Trying Instagram image extraction."
+                )
+
+                download_instagram_images(
+                    url,
+                    folder
+                )
+
+                files = find_media(folder)
 
         if not files:
 
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    "No downloadable image or video was found. "
-                    "The post may be unavailable or restricted."
+                    f"{platform.capitalize()} did not provide "
+                    "downloadable media. The post may be "
+                    "unavailable or restricted."
                 )
             )
 
@@ -565,15 +609,15 @@ def download(
         raise HTTPException(
             status_code=422,
             detail=(
-                f"{platform.capitalize()} could not provide this media. "
-                "It may be unavailable or restricted."
+                f"{platform.capitalize()} could not provide "
+                "this media. It may be unavailable or restricted."
             )
         )
 
     except Exception:
 
         logger.exception(
-            "Unexpected %s download error",
+            "Unexpected %s download error.",
             platform
         )
 
