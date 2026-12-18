@@ -32,7 +32,7 @@ logger = logging.getLogger("social-downloader")
 app = FastAPI(
     title="Social Downloader",
     description="Social media video downloader API",
-    version="1.3.0"
+    version="1.4.0"
 )
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
@@ -49,7 +49,7 @@ ALLOWED_EXTENSIONS = {
 
 
 # --------------------------------------------------
-# SUPPORTED PLATFORMS
+# SUPPORTED DOMAINS
 # --------------------------------------------------
 
 ALLOWED_DOMAINS = {
@@ -176,7 +176,7 @@ def get_platform(host: str):
 
 
 # --------------------------------------------------
-# BASE DOWNLOAD OPTIONS
+# DOWNLOAD OPTIONS
 # --------------------------------------------------
 
 def get_download_options(folder: str, platform: str):
@@ -209,7 +209,9 @@ def get_download_options(folder: str, platform: str):
 
         "merge_output_format": "mp4",
 
-        # YouTube JavaScript challenge support
+        # YouTube JavaScript challenge support.
+        # Deno must also be installed on Render.
+
         "js_runtimes": {
             "deno": {}
         },
@@ -219,18 +221,16 @@ def get_download_options(folder: str, platform: str):
         ]
     }
 
-    # Instagram browser impersonation
-    if platform == "instagram":
-        options["impersonate"] = "chrome"
+    # Do not force an unsupported Instagram
+    # impersonation target.
 
-    # YouTube player configuration
-    if platform == "youtube":
+    # Do not force a single YouTube player client.
+    # Allow yt-dlp to select supported clients.
 
-        options["extractor_args"] = {
-            "youtube": {
-                "player_client": ["web_safari"]
-            }
-        }
+    logger.info(
+        "Download configuration prepared for %s",
+        platform
+    )
 
     return options
 
@@ -245,7 +245,7 @@ def home():
     return {
         "service": "Social Downloader",
         "status": "online",
-        "version": "1.3.0"
+        "version": "1.4.0"
     }
 
 
@@ -257,7 +257,8 @@ def home():
 def health():
 
     return {
-        "status": "healthy"
+        "status": "healthy",
+        "version": "1.4.0"
     }
 
 
@@ -279,7 +280,10 @@ def platforms():
             "Pinterest",
             "Snapchat"
         ],
-        "note": "Availability depends on public access and platform restrictions."
+        "note": (
+            "Extraction depends on public availability, "
+            "platform restrictions and yt-dlp support."
+        )
     }
 
 
@@ -323,8 +327,10 @@ def download(
         files = [
             file
             for file in Path(folder).iterdir()
-            if file.is_file()
-            and file.suffix.lower() in ALLOWED_EXTENSIONS
+            if (
+                file.is_file()
+                and file.suffix.lower() in ALLOWED_EXTENSIONS
+            )
         ]
 
         if not files:
