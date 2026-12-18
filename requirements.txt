@@ -1,5 +1,6 @@
 fastapi
 uvicorn[standard]
 yt-dlp[default,curl-cffi]
+gallery-dl
 python-multipart
 bgutil-ytdlp-pot-provider
