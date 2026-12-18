@@ -8,12 +8,7 @@ import mimetypes
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import (
-    FastAPI,
-    HTTPException,
-    Depends
-)
-from fastapi.security import APIKeyHeader
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, HttpUrl
 from starlette.background import BackgroundTask
@@ -23,21 +18,31 @@ from yt_dlp.utils import DownloadError
 
 
 # --------------------------------------------------
-# CONFIGURATION
+# LOGGING
 # --------------------------------------------------
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("social-downloader")
 
+
+# --------------------------------------------------
+# APPLICATION SETTINGS
+# --------------------------------------------------
+
 app = FastAPI(
     title="Social Downloader",
     description="Self-hosted social media video downloader API",
-    version="1.0.0"
+    version="1.1.0"
 )
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
 
-MAX_SIZE = 100 * 1024 * 1024  # 100 MB
+MAX_SIZE = 100 * 1024 * 1024
+
+
+# --------------------------------------------------
+# ALLOWED PLATFORMS
+# --------------------------------------------------
 
 ALLOWED_DOMAINS = {
     "tiktok.com",
@@ -56,19 +61,18 @@ ALLOWED_DOMAINS = {
 
 
 # --------------------------------------------------
+# REQUEST MODEL
+# --------------------------------------------------
+
+class DownloadRequest(BaseModel):
+    url: HttpUrl
+
+
+# --------------------------------------------------
 # AUTHENTICATION
 # --------------------------------------------------
 
-# Creates a proper Authorize button in Swagger.
-authorization_scheme = APIKeyHeader(
-    name="Authorization",
-    scheme_name="AuthorizationToken",
-    description="Enter your Render API_TOKEN value without Bearer.",
-    auto_error=False
-)
-
-
-def authenticate(token: str = Depends(authorization_scheme)):
+def authenticate(token: str):
 
     if not API_TOKEN:
         raise HTTPException(
@@ -84,7 +88,6 @@ def authenticate(token: str = Depends(authorization_scheme)):
 
     token = token.strip()
 
-    # Accept either raw tokens or Bearer tokens.
     if token.lower().startswith("bearer "):
         token = token[7:].strip()
 
@@ -93,16 +96,6 @@ def authenticate(token: str = Depends(authorization_scheme)):
             status_code=401,
             detail="Invalid authorization token"
         )
-
-    return True
-
-
-# --------------------------------------------------
-# REQUEST MODEL
-# --------------------------------------------------
-
-class DownloadRequest(BaseModel):
-    url: HttpUrl
 
 
 # --------------------------------------------------
@@ -145,10 +138,11 @@ def validate_url(url: str):
 
 @app.get("/")
 def home():
+
     return {
         "service": "Social Downloader",
         "status": "online",
-        "version": "1.0.0"
+        "version": "1.1.0"
     }
 
 
@@ -158,6 +152,7 @@ def home():
 
 @app.get("/health")
 def health():
+
     return {
         "status": "healthy"
     }
@@ -170,8 +165,10 @@ def health():
 @app.post("/download")
 def download(
     request: DownloadRequest,
-    authenticated: bool = Depends(authenticate)
+    authorization: str = Header(default="")
 ):
+
+    authenticate(authorization)
 
     url = str(request.url)
 
@@ -186,23 +183,42 @@ def download(
         )
 
         options = {
+
             "outtmpl": output_template,
+
             "format": "best[ext=mp4]/best",
+
+            # YouTube JavaScript challenge support
+            "js_runtimes": {
+                "deno": {}
+            },
+
+            "remote_components": [
+                "ejs:github"
+            ],
+
             "noplaylist": True,
+
             "max_filesize": MAX_SIZE,
-            "socket_timeout": 20,
+
+            "socket_timeout": 30,
+
             "retries": 2,
+
             "quiet": True,
-            "no_warnings": True,
+
+            "no_warnings": False,
+
             "restrictfilenames": True,
+
             "merge_output_format": "mp4"
         }
 
-        # Download video.
+        logger.info("Starting download for: %s", url)
+
         with YoutubeDL(options) as ydl:
             ydl.download([url])
 
-        # Find downloaded video.
         allowed_extensions = {
             ".mp4",
             ".mov",
@@ -212,9 +228,9 @@ def download(
         }
 
         files = [
-            f for f in Path(folder).iterdir()
-            if f.is_file()
-            and f.suffix.lower() in allowed_extensions
+            file for file in Path(folder).iterdir()
+            if file.is_file()
+            and file.suffix.lower() in allowed_extensions
         ]
 
         if not files:
@@ -225,10 +241,9 @@ def download(
 
         video = max(
             files,
-            key=lambda f: f.stat().st_size
+            key=lambda file: file.stat().st_size
         )
 
-        # Enforce maximum file size.
         if video.stat().st_size > MAX_SIZE:
             raise HTTPException(
                 status_code=413,
@@ -240,7 +255,11 @@ def download(
             or "application/octet-stream"
         )
 
-        # Return video and clean temporary directory.
+        logger.info(
+            "Download completed successfully: %s",
+            video.name
+        )
+
         return FileResponse(
             path=str(video),
             media_type=media_type,
@@ -253,12 +272,22 @@ def download(
         )
 
     except HTTPException:
-        shutil.rmtree(folder, ignore_errors=True)
+
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
+
         raise
 
     except DownloadError:
-        logger.exception("Video download failed")
-        shutil.rmtree(folder, ignore_errors=True)
+
+        logger.exception("yt-dlp download failed")
+
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
 
         raise HTTPException(
             status_code=422,
@@ -266,10 +295,16 @@ def download(
         )
 
     except Exception:
+
         logger.exception("Unexpected download error")
-        shutil.rmtree(folder, ignore_errors=True)
+
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
 
         raise HTTPException(
             status_code=500,
             detail="An unexpected download error occurred"
         )
+        
