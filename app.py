@@ -16,22 +16,41 @@ from starlette.background import BackgroundTask
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
+
 # --------------------------------------------------
-# CONFIGURATION
+# LOGGING
 # --------------------------------------------------
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("social-downloader")
 
+
+# --------------------------------------------------
+# APPLICATION CONFIGURATION
+# --------------------------------------------------
+
 app = FastAPI(
     title="Social Downloader",
-    description="Download publicly accessible videos you own or have permission to download.",
-    version="1.2.0"
+    description="Social media video downloader API",
+    version="1.3.0"
 )
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
 
-MAX_SIZE = 100 * 1024 * 1024  # 100 MB
+MAX_SIZE = 100 * 1024 * 1024
+
+ALLOWED_EXTENSIONS = {
+    ".mp4",
+    ".mov",
+    ".m4v",
+    ".webm",
+    ".mkv"
+}
+
+
+# --------------------------------------------------
+# SUPPORTED PLATFORMS
+# --------------------------------------------------
 
 ALLOWED_DOMAINS = {
     "tiktok.com",
@@ -46,14 +65,6 @@ ALLOWED_DOMAINS = {
     "pinterest.com",
     "pin.it",
     "snapchat.com"
-}
-
-ALLOWED_EXTENSIONS = {
-    ".mp4",
-    ".mov",
-    ".m4v",
-    ".webm",
-    ".mkv"
 }
 
 
@@ -112,7 +123,7 @@ def validate_url(url: str):
     if parsed.username or parsed.password:
         raise HTTPException(
             status_code=400,
-            detail="URLs containing login credentials are not allowed."
+            detail="Invalid URL."
         )
 
     host = (parsed.hostname or "").lower().rstrip(".")
@@ -128,9 +139,104 @@ def validate_url(url: str):
             detail="Unsupported social media platform."
         )
 
+    return host
+
 
 # --------------------------------------------------
-# SERVICE ENDPOINTS
+# PLATFORM DETECTION
+# --------------------------------------------------
+
+def get_platform(host: str):
+
+    if host == "youtu.be" or host.endswith("youtube.com"):
+        return "youtube"
+
+    if host.endswith("instagram.com"):
+        return "instagram"
+
+    if host.endswith("tiktok.com"):
+        return "tiktok"
+
+    if host.endswith("facebook.com") or host == "fb.watch":
+        return "facebook"
+
+    if host.endswith("twitter.com") or host.endswith("x.com"):
+        return "x"
+
+    if host.endswith("threads.net"):
+        return "threads"
+
+    if host.endswith("pinterest.com") or host == "pin.it":
+        return "pinterest"
+
+    if host.endswith("snapchat.com"):
+        return "snapchat"
+
+    return "unknown"
+
+
+# --------------------------------------------------
+# BASE DOWNLOAD OPTIONS
+# --------------------------------------------------
+
+def get_download_options(folder: str, platform: str):
+
+    options = {
+
+        "outtmpl": str(
+            Path(folder) / "video.%(ext)s"
+        ),
+
+        "format": "best[ext=mp4]/best",
+
+        "noplaylist": True,
+
+        "max_filesize": MAX_SIZE,
+
+        "socket_timeout": 30,
+
+        "retries": 3,
+
+        "fragment_retries": 3,
+
+        "extractor_retries": 2,
+
+        "quiet": True,
+
+        "no_warnings": False,
+
+        "restrictfilenames": True,
+
+        "merge_output_format": "mp4",
+
+        # YouTube JavaScript challenge support
+        "js_runtimes": {
+            "deno": {}
+        },
+
+        "remote_components": [
+            "ejs:github"
+        ]
+    }
+
+    # Instagram browser impersonation
+    if platform == "instagram":
+        options["impersonate"] = "chrome"
+
+    # YouTube player configuration
+    if platform == "youtube":
+
+        options["extractor_args"] = {
+            "youtube": {
+                "player_client": ["web_safari"]
+            }
+        }
+
+    return options
+
+
+# --------------------------------------------------
+# HOME
 # --------------------------------------------------
 
 @app.get("/")
@@ -139,9 +245,13 @@ def home():
     return {
         "service": "Social Downloader",
         "status": "online",
-        "version": "1.2.0"
+        "version": "1.3.0"
     }
 
+
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
 
 @app.get("/health")
 def health():
@@ -152,7 +262,29 @@ def health():
 
 
 # --------------------------------------------------
-# VIDEO DOWNLOAD
+# PLATFORM INFORMATION
+# --------------------------------------------------
+
+@app.get("/platforms")
+def platforms():
+
+    return {
+        "supported": [
+            "TikTok",
+            "Instagram",
+            "Facebook",
+            "YouTube",
+            "X",
+            "Threads",
+            "Pinterest",
+            "Snapchat"
+        ],
+        "note": "Availability depends on public access and platform restrictions."
+    }
+
+
+# --------------------------------------------------
+# DOWNLOAD ENDPOINT
 # --------------------------------------------------
 
 @app.post("/download")
@@ -165,50 +297,29 @@ def download(
 
     url = str(request.url)
 
-    validate_url(url)
+    host = validate_url(url)
 
-    folder = tempfile.mkdtemp(prefix="social_")
+    platform = get_platform(host)
+
+    folder = tempfile.mkdtemp(
+        prefix="social_"
+    )
 
     try:
 
-        logger.info("Starting download: %s", url)
-
-        output_template = str(
-            Path(folder) / "video.%(ext)s"
+        logger.info(
+            "Starting %s download",
+            platform
         )
 
-        options = {
-            "outtmpl": output_template,
-
-            "format": "best[ext=mp4]/best",
-
-            "noplaylist": True,
-
-            "max_filesize": MAX_SIZE,
-
-            "socket_timeout": 30,
-
-            "retries": 3,
-
-            "fragment_retries": 3,
-
-            "extractor_retries": 2,
-
-            "quiet": True,
-
-            "no_warnings": True,
-
-            "restrictfilenames": True,
-
-            "merge_output_format": "mp4",
-
-            "overwrites": True
-        }
+        options = get_download_options(
+            folder,
+            platform
+        )
 
         with YoutubeDL(options) as ydl:
             ydl.download([url])
 
-        # Find downloaded video files
         files = [
             file
             for file in Path(folder).iterdir()
@@ -223,7 +334,6 @@ def download(
                 detail="No downloadable video was found."
             )
 
-        # Select the largest resulting video file
         video = max(
             files,
             key=lambda file: file.stat().st_size
@@ -235,7 +345,7 @@ def download(
 
             raise HTTPException(
                 status_code=422,
-                detail="The downloaded video file is empty."
+                detail="Downloaded file is empty."
             )
 
         if file_size > MAX_SIZE:
@@ -245,19 +355,18 @@ def download(
                 detail="Video exceeds the 100 MB limit."
             )
 
-        # Determine the actual content type
         media_type = (
             mimetypes.guess_type(video.name)[0]
             or "application/octet-stream"
         )
 
-        # Preserve the actual file extension
         filename = (
             "Social_Download" + video.suffix.lower()
         )
 
         logger.info(
-            "Download completed: %s (%s bytes)",
+            "%s download completed: %s (%s bytes)",
+            platform,
             filename,
             file_size
         )
@@ -285,7 +394,8 @@ def download(
     except DownloadError:
 
         logger.exception(
-            "yt-dlp extraction failed"
+            "%s extraction failed",
+            platform
         )
 
         shutil.rmtree(
@@ -296,17 +406,16 @@ def download(
         raise HTTPException(
             status_code=422,
             detail=(
-                "Unable to extract this video. "
-                "The platform may restrict access, "
-                "require authentication, or have changed "
-                "its video delivery system."
+                f"{platform.capitalize()} could not provide this video. "
+                "It may be unavailable or restricted."
             )
         )
 
     except Exception:
 
         logger.exception(
-            "Unexpected download error"
+            "Unexpected %s download error",
+            platform
         )
 
         shutil.rmtree(
@@ -318,4 +427,3 @@ def download(
             status_code=500,
             detail="An unexpected download error occurred."
         )
-        
