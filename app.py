@@ -26,13 +26,13 @@ logger = logging.getLogger("social-downloader")
 
 
 # --------------------------------------------------
-# APPLICATION CONFIGURATION
+# APPLICATION
 # --------------------------------------------------
 
 app = FastAPI(
     title="Social Downloader",
     description="Social media video downloader API",
-    version="1.4.0"
+    version="1.5.0"
 )
 
 API_TOKEN = os.getenv("API_TOKEN", "").strip()
@@ -40,17 +40,8 @@ API_TOKEN = os.getenv("API_TOKEN", "").strip()
 MAX_SIZE = 100 * 1024 * 1024
 
 ALLOWED_EXTENSIONS = {
-    ".mp4",
-    ".mov",
-    ".m4v",
-    ".webm",
-    ".mkv"
+    ".mp4", ".mov", ".m4v", ".webm", ".mkv"
 }
-
-
-# --------------------------------------------------
-# SUPPORTED DOMAINS
-# --------------------------------------------------
 
 ALLOWED_DOMAINS = {
     "tiktok.com",
@@ -182,7 +173,6 @@ def get_platform(host: str):
 def get_download_options(folder: str, platform: str):
 
     options = {
-
         "outtmpl": str(
             Path(folder) / "video.%(ext)s"
         ),
@@ -209,28 +199,20 @@ def get_download_options(folder: str, platform: str):
 
         "merge_output_format": "mp4",
 
-        # YouTube JavaScript challenge support.
-        # Deno must also be installed on Render.
+        # Allow yt-dlp to use its available
+        # JavaScript challenge components.
+        "remote_components": ["ejs:github"],
 
-        "js_runtimes": {
-            "deno": {}
-        },
-
-        "remote_components": [
-            "ejs:github"
-        ]
+        # Keep diagnostic messages in Render logs.
+        "logger": logger
     }
 
-    # Do not force an unsupported Instagram
-    # impersonation target.
+    # IMPORTANT:
+    # Do not force YouTube to use web_safari.
+    # Let yt-dlp select available player clients.
 
-    # Do not force a single YouTube player client.
-    # Allow yt-dlp to select supported clients.
-
-    logger.info(
-        "Download configuration prepared for %s",
-        platform
-    )
+    # Do not force Chrome impersonation.
+    # This avoids incompatible impersonation targets.
 
     return options
 
@@ -245,7 +227,7 @@ def home():
     return {
         "service": "Social Downloader",
         "status": "online",
-        "version": "1.4.0"
+        "version": "1.5.0"
     }
 
 
@@ -258,7 +240,7 @@ def health():
 
     return {
         "status": "healthy",
-        "version": "1.4.0"
+        "version": "1.5.0"
     }
 
 
@@ -281,8 +263,8 @@ def platforms():
             "Snapchat"
         ],
         "note": (
-            "Extraction depends on public availability, "
-            "platform restrictions and yt-dlp support."
+            "Availability depends on public access, "
+            "platform restrictions and extractor support."
         )
     }
 
@@ -327,14 +309,11 @@ def download(
         files = [
             file
             for file in Path(folder).iterdir()
-            if (
-                file.is_file()
-                and file.suffix.lower() in ALLOWED_EXTENSIONS
-            )
+            if file.is_file()
+            and file.suffix.lower() in ALLOWED_EXTENSIONS
         ]
 
         if not files:
-
             raise HTTPException(
                 status_code=422,
                 detail="No downloadable video was found."
@@ -348,14 +327,12 @@ def download(
         file_size = video.stat().st_size
 
         if file_size == 0:
-
             raise HTTPException(
                 status_code=422,
                 detail="Downloaded file is empty."
             )
 
         if file_size > MAX_SIZE:
-
             raise HTTPException(
                 status_code=413,
                 detail="Video exceeds the 100 MB limit."
