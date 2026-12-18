@@ -2,3 +2,4 @@ fastapi
 uvicorn[standard]
 yt-dlp[default,curl-cffi]
 python-multipart
+bgutil-ytdlp-pot-provider
